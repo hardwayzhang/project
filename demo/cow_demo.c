@@ -72,11 +72,18 @@ static void child_run_workload(
     child_modify_zero_page(zero_buf);
 }
 
-static int wait_for_ready_file(const char *ready_file, int timeout_ms) {
+static int wait_for_ready_file(const char *ready_file, pid_t tracer_pid, int timeout_ms) {
     int elapsed = 0;
     while (elapsed < timeout_ms) {
         if (access(ready_file, F_OK) == 0) {
             return 0;
+        }
+        if (tracer_pid > 0) {
+            int st = 0;
+            pid_t w = waitpid(tracer_pid, &st, WNOHANG);
+            if (w == tracer_pid) {
+                return -2;
+            }
         }
         usleep(20000);
         elapsed += 20;
@@ -299,7 +306,11 @@ int main(int argc, char **argv) {
             _exit(2);
         }
 
-        if (wait_for_ready_file(ready_file, 10000) != 0) {
+        int wait_rc = wait_for_ready_file(ready_file, tracer_pid, 60000);
+        if (wait_rc == -2) {
+            write_str("[child] Perf tracer exited before signaling ready\n");
+            _exit(3);
+        } else if (wait_rc != 0) {
             write_str("[child] Timed out waiting for perf tracer ready signal\n");
             _exit(3);
         }

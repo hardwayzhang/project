@@ -171,9 +171,13 @@ cleanup() {
 
     rm -f "$CTL_FIFO" "$ACK_FIFO" 2>/dev/null || true
 
-    for p in "${ADDED_PROBES[@]}"; do
-        "$PERF" probe -q -d "probe:${p}" 2>/dev/null || true
-    done
+    if [[ "${#ADDED_PROBES[@]}" -gt 0 ]]; then
+        local del_args=()
+        for p in "${ADDED_PROBES[@]}"; do
+            del_args+=(-d "probe:${p}")
+        done
+        "$PERF" probe -q "${del_args[@]}" 2>/dev/null || true
+    fi
 }
 
 on_signal() {
@@ -215,27 +219,35 @@ else
     WP_COPY_DEF="${PROBE_WP_COPY}=wp_page_copy addr=+${VMF_ADDR}(${ARG1_REG}):x64 real_addr=+${VMF_REAL_ADDR}(${ARG1_REG}):x64 orig_pte=+${VMF_ORIG_PTE}(${ARG1_REG}):x64 page=+${VMF_PAGE}(${ARG1_REG}):x64 vma_start=${VMA_DEREF_START} vma_end=${VMA_DEREF_END}${VMA_FLAGS_ARG}"
 fi
 
-register_probe() {
-    local name="$1"
-    local def="$2"
-    "$PERF" probe -q -f --add "$def" || die "Failed to register perf probe: $def"
-    ADDED_PROBES+=("$name")
-    log "Registered probe: probe:${name}"
+register_probes() {
+    # Register all probes in a single `perf probe` invocation so kernels with
+    # large vmlinux debuginfo only load symbols once.
+    local probe_args=()
+    local names=()
+    while [[ $# -ge 2 ]]; do
+        names+=("$1")
+        probe_args+=(--add "$2")
+        shift 2
+    done
+    "$PERF" probe -q -f "${probe_args[@]}" || die "Failed to register perf probes: ${probe_args[*]}"
+    for name in "${names[@]}"; do
+        ADDED_PROBES+=("$name")
+        log "Registered probe: probe:${name}"
+    done
 }
 
 EVENT_ARGS=()
 case "$PROBE_MODE" in
     both)
-        register_probe "$PROBE_DO_WP" "$DO_WP_DEF"
-        register_probe "$PROBE_WP_COPY" "$WP_COPY_DEF"
+        register_probes "$PROBE_DO_WP" "$DO_WP_DEF" "$PROBE_WP_COPY" "$WP_COPY_DEF"
         EVENT_ARGS+=(-e "probe:${PROBE_DO_WP}" -e "probe:${PROBE_WP_COPY}")
         ;;
     do_wp_page)
-        register_probe "$PROBE_DO_WP" "$DO_WP_DEF"
+        register_probes "$PROBE_DO_WP" "$DO_WP_DEF"
         EVENT_ARGS+=(-e "probe:${PROBE_DO_WP}")
         ;;
     wp_page_copy)
-        register_probe "$PROBE_WP_COPY" "$WP_COPY_DEF"
+        register_probes "$PROBE_WP_COPY" "$WP_COPY_DEF"
         EVENT_ARGS+=(-e "probe:${PROBE_WP_COPY}")
         if [[ "$EXCLUDE_ZERO_PAGE" -eq 1 ]]; then
             EVENT_ARGS+=(--filter "page != 0")
@@ -243,11 +255,16 @@ case "$PROBE_MODE" in
         ;;
 esac
 
+[[ -d "/proc/${TARGET_PID}" ]] || die "Target process ${TARGET_PID} exited before perf record could attach"
+
 log "Starting perf record -g on PID ${TARGET_PID} (mode=${PROBE_MODE})..."
 
-if "$PERF" record -h 2>&1 | grep -q -- '--control'; then
-    # Deterministic handshake: start perf with events disabled (-D -1), then send
-    # "enable" over control FIFO and wait for "ack" after synthesis & enable complete.
+# `perf record -h` exits with 129; capture output safely under `set -euo pipefail`.
+PERF_RECORD_HELP="$("$PERF" record -h 2>&1 || true)"
+
+if grep -q -- '--control' <<<"$PERF_RECORD_HELP" && grep -q -- '-D, --delay' <<<"$PERF_RECORD_HELP"; then
+    # Deterministic handshake (perf >= 5.9): start perf with events disabled (-D -1),
+    # then send "enable" over control FIFO and wait for "ack" after synthesis completes.
     mkfifo "$CTL_FIFO" "$ACK_FIFO"
     exec 3<>"$CTL_FIFO"
     exec 4<>"$ACK_FIFO"
@@ -259,29 +276,40 @@ if "$PERF" record -h 2>&1 | grep -q -- '--control'; then
 
     printf 'enable\n' >&3
     ack=""
-    if ! IFS= read -r -t 5 ack <&4 || [[ "$ack" != "ack" ]]; then
+    if ! IFS= read -r -t 10 ack <&4 || [[ "$ack" != "ack" ]]; then
         exec 3>&- 4>&-
         cat "$PERF_RECORD_LOG" >&2 || true
         die "perf record control handshake failed (ack='${ack}')"
     fi
     exec 3>&- 4>&-
 else
+    # Legacy perf compatibility (e.g. perf 5.4): only use universal flags (-g -p -o -e).
     "$PERF" record -g -p "$TARGET_PID" -o "$PERF_DATA" "${EVENT_ARGS[@]}" >"$PERF_RECORD_LOG" 2>&1 &
     PERF_PID=$!
 
     tries=0
+    attached=0
     while (( tries < 250 )); do
         if ! kill -0 "$PERF_PID" 2>/dev/null; then
             cat "$PERF_RECORD_LOG" >&2 || true
             die "perf record exited prematurely before attaching"
         fi
+        if [[ ! -d "/proc/${TARGET_PID}" ]]; then
+            die "Target process ${TARGET_PID} exited while perf record was attaching"
+        fi
         if [[ -f "$PERF_DATA" ]] && ls -l "/proc/${PERF_PID}/fd" 2>/dev/null | grep -q 'perf_event'; then
-            sleep 0.1
+            # Allow perf to finish /proc/<pid> MMAP/COMM synthesis before signaling READY.
+            sleep 0.15
+            attached=1
             break
         fi
         sleep 0.02
         ((tries += 1))
     done
+    if [[ "$attached" -ne 1 ]]; then
+        cat "$PERF_RECORD_LOG" >&2 || true
+        die "Timed out waiting for perf record to attach to PID ${TARGET_PID}"
+    fi
 fi
 
 log "perf record attached and enabled (perf PID=${PERF_PID})"
