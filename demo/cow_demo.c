@@ -129,18 +129,21 @@ static pid_t spawn_tracer_from_child(
     return tracer_pid;
 }
 
-static int resolve_script_path(const char *explicit_path, char *out, size_t out_sz) {
-    if (explicit_path && explicit_path[0] != '\0') {
-        if (access(explicit_path, X_OK) == 0) {
-            snprintf(out, out_sz, "%s", explicit_path);
-            return 0;
-        }
+static int canonicalize_executable(const char *candidate, char *out, size_t out_sz) {
+    char resolved[PATH_MAX];
+    if (!realpath(candidate, resolved)) {
         return -1;
     }
+    if (access(resolved, X_OK) != 0) {
+        return -1;
+    }
+    int n = snprintf(out, out_sz, "%s", resolved);
+    return (n > 0 && (size_t)n < out_sz) ? 0 : -1;
+}
 
-    if (access("./scripts/trace_cow.sh", X_OK) == 0) {
-        snprintf(out, out_sz, "./scripts/trace_cow.sh");
-        return 0;
+static int resolve_script_path(const char *explicit_path, char *out, size_t out_sz) {
+    if (explicit_path && explicit_path[0] != '\0') {
+        return canonicalize_executable(explicit_path, out, out_sz);
     }
 
     char exe_buf[PATH_MAX];
@@ -153,11 +156,17 @@ static int resolve_script_path(const char *explicit_path, char *out, size_t out_
             "%s/scripts/trace_cow.sh",
         };
         for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-            int n = snprintf(out, out_sz, candidates[i], dir);
-            if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) {
+            char cand[PATH_MAX];
+            int n = snprintf(cand, sizeof(cand), candidates[i], dir);
+            if (n > 0 && (size_t)n < sizeof(cand) &&
+                canonicalize_executable(cand, out, out_sz) == 0) {
                 return 0;
             }
         }
+    }
+
+    if (canonicalize_executable("./scripts/trace_cow.sh", out, out_sz) == 0) {
+        return 0;
     }
 
     return -1;
