@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <libgen.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -127,20 +129,71 @@ static pid_t spawn_tracer_from_child(
     return tracer_pid;
 }
 
+static int resolve_script_path(const char *explicit_path, char *out, size_t out_sz) {
+    if (explicit_path && explicit_path[0] != '\0') {
+        if (access(explicit_path, X_OK) == 0) {
+            snprintf(out, out_sz, "%s", explicit_path);
+            return 0;
+        }
+        return -1;
+    }
+
+    if (access("./scripts/trace_cow.sh", X_OK) == 0) {
+        snprintf(out, out_sz, "./scripts/trace_cow.sh");
+        return 0;
+    }
+
+    char exe_buf[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (len > 0) {
+        exe_buf[len] = '\0';
+        char *dir = dirname(exe_buf);
+        const char *candidates[] = {
+            "%s/../scripts/trace_cow.sh",
+            "%s/scripts/trace_cow.sh",
+        };
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+            int n = snprintf(out, out_sz, candidates[i], dir);
+            if (n > 0 && (size_t)n < out_sz && access(out, X_OK) == 0) {
+                return 0;
+            }
+        }
+    }
+
+    return -1;
+}
+
 int main(int argc, char **argv) {
-    const char *script_path = "./scripts/trace_cow.sh";
+    const char *explicit_script = NULL;
     const char *out_dir = "/tmp/cow_demo_trace";
     int extra_start = argc;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
-            script_path = argv[++i];
+            explicit_script = argv[++i];
         } else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) {
             out_dir = argv[++i];
         } else if (strcmp(argv[i], "--") == 0) {
             extra_start = i + 1;
             break;
         }
+    }
+
+    char script_path[PATH_MAX];
+    if (resolve_script_path(explicit_script, script_path, sizeof(script_path)) != 0) {
+        fprintf(stderr,
+                "[parent] ERROR: Cannot find executable trace_cow.sh (checked cwd and relative to binary).\n"
+                "         Pass --script /path/to/scripts/trace_cow.sh explicitly.\n");
+        return 1;
+    }
+
+    if (geteuid() != 0 && system("sudo -n true >/dev/null 2>&1") != 0) {
+        fprintf(stderr,
+                "[parent] ERROR: Running as uid=%d without cached/passwordless sudo.\n"
+                "         Registering do_wp_page kprobes requires root privileges.\n"
+                "         Please run: sudo %s   (or run 'sudo -v' first).\n",
+                (int)geteuid(), argv[0]);
+        return 1;
     }
 
     int extra_argc = (extra_start < argc) ? (argc - extra_start) : 0;
