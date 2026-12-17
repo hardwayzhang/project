@@ -766,6 +766,8 @@ class WatchdogDaemon:
             "record",
             "-e",
             self.probe_event,
+            "-c",
+            "1",
             "-p",
             str(proc_info.pid),
             "-g",

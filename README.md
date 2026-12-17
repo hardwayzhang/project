@@ -4,7 +4,7 @@ A continuous multi-process Linux `perf` uprobe watchdog (`watchdog_pthread_creat
 
 ## Files
 
-- `watchdog_pthread_create.py` — Continuous `daemon_multi` watchdog that scans `/proc/<pid>/cmdline`, ensures a `pthread_create` uprobe via `perf probe`, records concurrent matching processes with `perf record -g --call-graph fp`, and runs `perf report --stdio` when each process exits or when the watchdog shuts down.
+- `watchdog_pthread_create.py` — Continuous `daemon_multi` watchdog that scans `/proc/<pid>/cmdline`, ensures a `pthread_create` uprobe via `perf probe`, records concurrent matching processes with `perf record -c 1 -g --call-graph fp`, and runs `perf report --stdio` when each process exits or when the watchdog shuts down.
 - `diy_room_demo.c` + `Makefile` — C sample program simulating `DIYRoom` by periodically creating threads from two distinct non-inlined helpers (`spawn_audio_worker` and `spawn_video_worker`), compiled with `-fno-omit-frame-pointer -g -pthread`.
 - `test_watchdog_pthread_create.py` — Unit and end-to-end tests (using mocked `perf` subprocesses plus the real compiled `diy_room_demo` binary).
 

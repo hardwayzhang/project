@@ -339,7 +339,7 @@ class TestDaemonMocked(unittest.TestCase):
                     self.assertEqual(sorted(daemon.sessions.keys()), [301, 302])
                     self.assertEqual(len(spawned_cmds), 2)
                     for cmd in spawned_cmds:
-                        self.assertEqual(cmd[:4], ["perf", "record", "-e", "probe_watchdog:pthread_create"])
+                        self.assertEqual(cmd[:6], ["perf", "record", "-e", "probe_watchdog:pthread_create", "-c", "1"])
                         self.assertIn("-g", cmd)
                         self.assertIn("--call-graph", cmd)
                         self.assertEqual(cmd[cmd.index("--call-graph") + 1], "fp")
@@ -456,6 +456,9 @@ class TestEndToEndWithRealDemoBinary(unittest.TestCase):
                         pid = args[args.index("-p") + 1]
                         out = pathlib.Path(args[args.index("-o") + 1])
                         event = args[args.index("-e") + 1]
+                        count = args[args.index("-c") + 1]
+                        if count != "1":
+                            sys.exit(3)
                         stop = False
 
                         def on_sig(signum, frame):
