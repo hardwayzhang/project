@@ -1,0 +1,8 @@
+diy_room_demo
+*.o
+__pycache__/
+*.pyc
+perf_watchdog_output/
+perf_*.data
+perf_*.data.old
+report_*.txt
