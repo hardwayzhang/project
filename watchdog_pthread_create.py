@@ -94,7 +94,7 @@ class RecordingSession:
         data_path: Path,
         report_path: Path,
         proc: subprocess.Popen,
-        output_file: IO[str],
+        output_file: IO[bytes],
         started_at: datetime,
     ) -> None:
         self.pid = pid
@@ -775,14 +775,13 @@ class WatchdogDaemon:
             str(data_path),
         ]
 
-        output_file = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+        output_file = tempfile.TemporaryFile(mode="w+b")
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdout=output_file,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                universal_newlines=True,
             )
         except OSError as exc:
             output_file.close()
@@ -853,7 +852,11 @@ class WatchdogDaemon:
         try:
             session.output_file.flush()
             session.output_file.seek(0)
-            captured = session.output_file.read().strip()
+            raw_output = session.output_file.read()
+            if isinstance(raw_output, bytes):
+                captured = raw_output.decode("utf-8", errors="replace").strip()
+            else:
+                captured = str(raw_output).strip()
         except OSError:
             pass
         finally:

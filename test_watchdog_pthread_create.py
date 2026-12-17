@@ -383,7 +383,9 @@ class TestDaemonMocked(unittest.TestCase):
                 subprocess.TimeoutExpired(["perf"], 0.05),
                 -9,
             ]
-            out_f = tempfile.TemporaryFile(mode="w+")
+            out_f = tempfile.TemporaryFile(mode="w+b")
+            out_f.write(b"perf warning: \xff invalid utf-8\n")
+            out_f.flush()
             session = wd.RecordingSession(
                 pid=1234,
                 cmdline="./diy_room_demo --tag DIYRoom",
@@ -397,8 +399,9 @@ class TestDaemonMocked(unittest.TestCase):
                 started_at=wd.datetime.now(),
             )
 
-            rc, _ = daemon.stop_perf_record(session)
+            rc, captured = daemon.stop_perf_record(session)
             self.assertEqual(rc, -9)
+            self.assertIn("perf warning:", captured)
             self.assertEqual(
                 proc.send_signal.call_args_list,
                 [mock.call(signal.SIGINT), mock.call(signal.SIGTERM)],
