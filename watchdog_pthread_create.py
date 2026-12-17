@@ -29,9 +29,12 @@ DEFAULT_PROBE_GROUP = "probe_watchdog"
 DEFAULT_PROBE_NAME = "pthread_create"
 DEFAULT_PERF_BIN = "perf"
 
+NATURAL_EXIT_TIMEOUT_SEC = 2.0
 SIGINT_TIMEOUT_SEC = 5.0
 SIGTERM_TIMEOUT_SEC = 3.0
 SIGKILL_TIMEOUT_SEC = 2.0
+
+_SUDO_VALUE_FLAGS = {"-C", "-D", "-R", "-T", "-U", "-g", "-h", "-p", "-r", "-t", "-u"}
 
 _LIB_NAME_RE = re.compile(r"^(?:libc\.so\.6|libc-[0-9.]+\.so|libpthread\.so\.0|libpthread-[0-9.]+\.so)$")
 _NM_DEFINED_RE = re.compile(r"^\s*[0-9a-fA-F]+\s+[TWtwi]\s+(?P<sym>[^\s]+)\s*$")
@@ -289,10 +292,21 @@ def library_defines_symbol(lib_path: str, symbol: str = "pthread_create") -> Opt
     return None
 
 
-def _perf_probe_finds_symbol(perf_bin: str, lib_path: str, symbol: str = "pthread_create") -> bool:
+def build_perf_cmd(perf_bin: str, args: Sequence[str], use_sudo: bool = False) -> List[str]:
+    """Build a perf command list, optionally prefixed with `sudo`."""
+    prefix = ["sudo", perf_bin] if use_sudo else [perf_bin]
+    return prefix + list(args)
+
+
+def _perf_probe_finds_symbol(
+    perf_bin: str,
+    lib_path: str,
+    symbol: str = "pthread_create",
+    use_sudo: bool = False,
+) -> bool:
     try:
         res = subprocess.run(
-            [perf_bin, "probe", "-x", lib_path, "-F", f"{symbol}*"],
+            build_perf_cmd(perf_bin, ["probe", "-x", lib_path, "-F", f"{symbol}*"], use_sudo=use_sudo),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -309,7 +323,11 @@ def _perf_probe_finds_symbol(perf_bin: str, lib_path: str, symbol: str = "pthrea
     return False
 
 
-def detect_pthread_library(lib_path: Optional[str] = None, perf_bin: str = DEFAULT_PERF_BIN) -> str:
+def detect_pthread_library(
+    lib_path: Optional[str] = None,
+    perf_bin: str = DEFAULT_PERF_BIN,
+    use_sudo: bool = False,
+) -> str:
     """Resolve the shared library defining `pthread_create`.
 
     Handles glibc >= 2.34 (merged into libc.so.6 while libpthread.so.0 is a stub)
@@ -337,7 +355,7 @@ def detect_pthread_library(lib_path: Optional[str] = None, perf_bin: str = DEFAU
 
     if unresolved_tools:
         for candidate in candidates:
-            if _perf_probe_finds_symbol(perf_bin, candidate, "pthread_create"):
+            if _perf_probe_finds_symbol(perf_bin, candidate, "pthread_create", use_sudo=use_sudo):
                 return candidate
         LOG.warning(
             "Could not inspect ELF symbols (nm/readelf/objdump unavailable); falling back to %s",
@@ -383,7 +401,7 @@ def _format_permission_hint(stderr: str) -> str:
         return (
             " (Hint: perf uprobe requires root or CAP_PERFMON/CAP_SYS_ADMIN, "
             "write access to tracefs uprobe_events, and a permissive "
-            "/proc/sys/kernel/perf_event_paranoid.)"
+            "/proc/sys/kernel/perf_event_paranoid; or pass --sudo if `sudo perf` is allowed.)"
         )
     return ""
 
@@ -417,11 +435,13 @@ def ensure_uprobe(
     lib_path: str,
     probe_group: str,
     probe_name: str,
+    use_sudo: bool = False,
 ) -> str:
     """Ensure the pthread_create uprobe event exists, reusing it if already registered."""
+    list_cmd = build_perf_cmd(perf_bin, ["probe", "-l"], use_sudo=use_sudo)
     try:
         list_res = subprocess.run(
-            [perf_bin, "probe", "-l"],
+            list_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -429,7 +449,8 @@ def ensure_uprobe(
         )
     except FileNotFoundError as exc:
         raise RuntimeError(
-            f"perf binary not found: {perf_bin!r}. Install linux-tools/perf or pass --perf-bin."
+            f"Command not found: {list_cmd[0]!r} (perf_bin={perf_bin!r}). "
+            "Install linux-tools/perf or pass --perf-bin."
         ) from exc
 
     if list_res.returncode == 0:
@@ -444,7 +465,7 @@ def ensure_uprobe(
             return existing
 
     probe_target = f"{probe_group}:{probe_name}=pthread_create" if probe_group else f"{probe_name}=pthread_create"
-    add_cmd = [perf_bin, "probe", "-x", lib_path, probe_target]
+    add_cmd = build_perf_cmd(perf_bin, ["probe", "-x", lib_path, probe_target], use_sudo=use_sudo)
     LOG.info("Creating perf uprobe: %s", " ".join(add_cmd))
     add_res = subprocess.run(
         add_cmd,
@@ -457,7 +478,7 @@ def ensure_uprobe(
     if add_res.returncode != 0:
         # Handle concurrent creation race where the probe already exists.
         recheck = subprocess.run(
-            [perf_bin, "probe", "-l"],
+            list_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -485,7 +506,7 @@ def ensure_uprobe(
         return f"{probe_group}:{probe_name}"
 
     recheck = subprocess.run(
-        [perf_bin, "probe", "-l"],
+        list_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
@@ -562,8 +583,22 @@ def is_perf_process(argv: Sequence[str], comm: str, perf_bin: str = DEFAULT_PERF
     if comm in ("perf", perf_comm_prefix):
         return True
     if argv0_base == "sudo":
+        skip_next = False
+        after_double_dash = False
         for arg in argv[1:]:
-            if arg.startswith("-"):
+            if skip_next:
+                skip_next = False
+                continue
+            if not after_double_dash:
+                if arg == "--":
+                    after_double_dash = True
+                    continue
+                if arg in _SUDO_VALUE_FLAGS:
+                    skip_next = True
+                    continue
+                if arg.startswith("-"):
+                    continue
+            if "=" in arg and not arg.startswith("/"):
                 continue
             return os.path.basename(arg) in ("perf", perf_base)
     return False
@@ -706,7 +741,9 @@ class WatchdogDaemon:
         lib_path: Optional[str] = None,
         keep_data: bool = True,
         perf_bin: str = DEFAULT_PERF_BIN,
+        use_sudo: bool = False,
         proc_root: str = "/proc",
+        natural_exit_timeout: float = NATURAL_EXIT_TIMEOUT_SEC,
         sigint_timeout: float = SIGINT_TIMEOUT_SEC,
         sigterm_timeout: float = SIGTERM_TIMEOUT_SEC,
     ) -> None:
@@ -718,7 +755,9 @@ class WatchdogDaemon:
         self.lib_path = lib_path
         self.keep_data = keep_data
         self.perf_bin = perf_bin
+        self.use_sudo = use_sudo
         self.proc_root = proc_root
+        self.natural_exit_timeout = natural_exit_timeout
         self.sigint_timeout = sigint_timeout
         self.sigterm_timeout = sigterm_timeout
 
@@ -733,6 +772,7 @@ class WatchdogDaemon:
         self.resolved_lib_path = detect_pthread_library(
             lib_path=self.lib_path,
             perf_bin=self.perf_bin,
+            use_sudo=self.use_sudo,
         )
         LOG.info("Using pthread_create library: %s", self.resolved_lib_path)
         self.probe_event = ensure_uprobe(
@@ -740,6 +780,7 @@ class WatchdogDaemon:
             lib_path=self.resolved_lib_path,
             probe_group=self.probe_group,
             probe_name=self.probe_name,
+            use_sudo=self.use_sudo,
         )
         LOG.info("Ready with uprobe event: %s", self.probe_event)
 
@@ -761,21 +802,24 @@ class WatchdogDaemon:
 
         now = datetime.now()
         ts, data_path, report_path = self._allocate_paths(proc_info.pid, now)
-        cmd = [
+        cmd = build_perf_cmd(
             self.perf_bin,
-            "record",
-            "-e",
-            self.probe_event,
-            "-c",
-            "1",
-            "-p",
-            str(proc_info.pid),
-            "-g",
-            "--call-graph",
-            "fp",
-            "-o",
-            str(data_path),
-        ]
+            [
+                "record",
+                "-e",
+                self.probe_event,
+                "-c",
+                "1",
+                "-p",
+                str(proc_info.pid),
+                "-g",
+                "--call-graph",
+                "fp",
+                "-o",
+                str(data_path),
+            ],
+            use_sudo=self.use_sudo,
+        )
 
         output_file = tempfile.TemporaryFile(mode="w+b")
         try:
@@ -783,7 +827,9 @@ class WatchdogDaemon:
                 cmd,
                 stdout=output_file,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                # Keep sudo perf in the foreground process group so terminal Ctrl-C
+                # delivers SIGINT to sudo perf even when watchdog runs as non-root.
+                start_new_session=not self.use_sudo,
             )
         except OSError as exc:
             output_file.close()
@@ -813,42 +859,107 @@ class WatchdogDaemon:
         )
         return session
 
-    def stop_perf_record(self, session: RecordingSession) -> Tuple[Optional[int], str]:
-        """Cleanly terminate `perf record` with SIGINT and timeout fallbacks."""
+    def stop_perf_record(
+        self,
+        session: RecordingSession,
+        *,
+        target_exited: bool = False,
+    ) -> Tuple[Optional[int], str]:
+        """Cleanly wait for or terminate `perf record` with SIGINT and timeout fallbacks.
+
+        When the target process has already exited (or when `--sudo` is enabled),
+        wait briefly for `perf record -p <pid>` to flush and exit on its own before
+        sending signals. Any PermissionError from signaling a root-owned `sudo perf`
+        process is handled gracefully without crashing.
+        """
         proc = session.proc
+        if proc.poll() is None and (target_exited or self.use_sudo):
+            natural_wait = min(self.natural_exit_timeout, self.sigint_timeout)
+            try:
+                proc.wait(timeout=natural_wait)
+            except subprocess.TimeoutExpired:
+                pass
+
         if proc.poll() is None:
+            sigint_eperm = False
             try:
                 proc.send_signal(signal.SIGINT)
             except ProcessLookupError:
                 pass
-            try:
-                proc.wait(timeout=self.sigint_timeout)
-            except subprocess.TimeoutExpired:
+            except PermissionError:
+                sigint_eperm = True
                 LOG.warning(
-                    "perf record (perf_pid=%d, target_pid=%d) did not exit after SIGINT; sending SIGTERM",
+                    "Cannot signal root-owned perf record (perf_pid=%d, target_pid=%d) as non-root; "
+                    "waiting up to %.1fs for it to exit naturally",
                     proc.pid,
                     session.pid,
+                    self.sigint_timeout,
                 )
+
+            if sigint_eperm:
                 try:
-                    proc.send_signal(signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=self.sigterm_timeout)
+                    proc.wait(timeout=self.sigint_timeout)
                 except subprocess.TimeoutExpired:
                     LOG.warning(
-                        "perf record (perf_pid=%d, target_pid=%d) did not exit after SIGTERM; sending SIGKILL",
+                        "perf record (perf_pid=%d, target_pid=%d) is still running after %.1fs "
+                        "and cannot be signaled without root privileges",
+                        proc.pid,
+                        session.pid,
+                        self.sigint_timeout,
+                    )
+            else:
+                try:
+                    proc.wait(timeout=self.sigint_timeout)
+                except subprocess.TimeoutExpired:
+                    LOG.warning(
+                        "perf record (perf_pid=%d, target_pid=%d) did not exit after SIGINT; sending SIGTERM",
                         proc.pid,
                         session.pid,
                     )
+                    sigterm_eperm = False
                     try:
-                        proc.kill()
+                        proc.send_signal(signal.SIGTERM)
                     except ProcessLookupError:
                         pass
+                    except PermissionError:
+                        sigterm_eperm = True
+                        LOG.warning(
+                            "Cannot send SIGTERM to perf record (perf_pid=%d, target_pid=%d) due to permissions; "
+                            "waiting up to %.1fs",
+                            proc.pid,
+                            session.pid,
+                            self.sigterm_timeout,
+                        )
                     try:
-                        proc.wait(timeout=SIGKILL_TIMEOUT_SEC)
+                        proc.wait(timeout=self.sigterm_timeout)
                     except subprocess.TimeoutExpired:
-                        pass
+                        if sigterm_eperm:
+                            LOG.warning(
+                                "perf record (perf_pid=%d, target_pid=%d) is still running after %.1fs",
+                                proc.pid,
+                                session.pid,
+                                self.sigterm_timeout,
+                            )
+                        else:
+                            LOG.warning(
+                                "perf record (perf_pid=%d, target_pid=%d) did not exit after SIGTERM; sending SIGKILL",
+                                proc.pid,
+                                session.pid,
+                            )
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                            except PermissionError:
+                                LOG.warning(
+                                    "Cannot send SIGKILL to perf record (perf_pid=%d, target_pid=%d) due to permissions",
+                                    proc.pid,
+                                    session.pid,
+                                )
+                            try:
+                                proc.wait(timeout=SIGKILL_TIMEOUT_SEC)
+                            except subprocess.TimeoutExpired:
+                                pass
 
         captured = ""
         try:
@@ -869,9 +980,15 @@ class WatchdogDaemon:
 
         return proc.returncode, captured
 
-    def analyze_session(self, session: RecordingSession, reason: str) -> Optional[Path]:
+    def analyze_session(
+        self,
+        session: RecordingSession,
+        reason: str,
+        *,
+        target_exited: bool = False,
+    ) -> Optional[Path]:
         """Stop perf record, run `perf report --stdio`, save report, and log summary."""
-        record_rc, record_log = self.stop_perf_record(session)
+        record_rc, record_log = self.stop_perf_record(session, target_exited=target_exited)
         ended_at = datetime.now()
 
         if not session.data_path.exists() or session.data_path.stat().st_size == 0:
@@ -890,7 +1007,11 @@ class WatchdogDaemon:
                     pass
             return None
 
-        report_cmd = [self.perf_bin, "report", "--stdio", "-i", str(session.data_path)]
+        report_cmd = build_perf_cmd(
+            self.perf_bin,
+            ["report", "--stdio", "-i", str(session.data_path)],
+            use_sudo=self.use_sudo,
+        )
         res = subprocess.run(
             report_cmd,
             stdout=subprocess.PIPE,
@@ -940,19 +1061,19 @@ class WatchdogDaemon:
         generated_reports: List[Path] = []
 
         # 1. Check active sessions for exited target PIDs or exited perf record processes.
-        finished: List[Tuple[int, str]] = []
+        finished: List[Tuple[int, str, bool]] = []
         for pid, session in list(self.sessions.items()):
             perf_exited = session.proc.poll() is not None
             target_alive = is_pid_alive(pid, expected_start_time=session.start_time, proc_root=self.proc_root)
             if not target_alive:
-                finished.append((pid, "target process exited"))
+                finished.append((pid, "target process exited", True))
             elif perf_exited:
-                finished.append((pid, f"perf record exited (rc={session.proc.returncode})"))
+                finished.append((pid, f"perf record exited (rc={session.proc.returncode})", False))
 
-        for pid, reason in finished:
+        for pid, reason, target_exited in finished:
             session = self.sessions.pop(pid, None)
             if session is not None:
-                report = self.analyze_session(session, reason=reason)
+                report = self.analyze_session(session, reason=reason, target_exited=target_exited)
                 if report is not None:
                     generated_reports.append(report)
 
@@ -980,7 +1101,12 @@ class WatchdogDaemon:
         for pid in active_pids:
             session = self.sessions.pop(pid, None)
             if session is not None:
-                report = self.analyze_session(session, reason=reason)
+                target_exited = not is_pid_alive(
+                    pid,
+                    expected_start_time=session.start_time,
+                    proc_root=self.proc_root,
+                )
+                report = self.analyze_session(session, reason=reason, target_exited=target_exited)
                 if report is not None:
                     generated_reports.append(report)
         return generated_reports
@@ -1001,12 +1127,13 @@ class WatchdogDaemon:
         self.setup()
         self.install_signal_handlers()
         LOG.info(
-            "Watchdog daemon_multi started: match=%r interval=%.2fs event=%s output_dir=%s keep_data=%s",
+            "Watchdog daemon_multi started: match=%r interval=%.2fs event=%s output_dir=%s keep_data=%s sudo=%s",
             self.match,
             self.interval,
             self.probe_event,
             self.output_dir,
             self.keep_data,
+            self.use_sudo,
         )
         try:
             while not self.shutdown_event.is_set():
@@ -1081,6 +1208,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Path or command name for perf binary (default: {DEFAULT_PERF_BIN})",
     )
     parser.add_argument(
+        "--sudo",
+        action="store_true",
+        default=False,
+        help="Prefix perf invocations with `sudo` (run watchdog as non-root when only `sudo perf` is permitted)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1111,6 +1244,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lib_path=args.lib_path,
         keep_data=args.keep_data,
         perf_bin=args.perf_bin,
+        use_sudo=args.sudo,
     )
     try:
         return daemon.run()

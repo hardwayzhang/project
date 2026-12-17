@@ -36,9 +36,17 @@ Options for `diy_room_demo`:
 
 ## Run the Watchdog
 
-In one terminal (as root / with `perf` permissions):
+In one terminal, run as root (`sudo python3 ...`) **or** as a normal user with `--sudo` (when sudoers permits `sudo perf` but not `sudo python3`):
 
 ```bash
+# Option A: non-root user with `sudo perf` access
+python3 watchdog_pthread_create.py \
+  --sudo \
+  --match DIYRoom \
+  --interval 0.5 \
+  --output-dir ./perf_watchdog_output
+
+# Option B: running directly as root
 sudo python3 watchdog_pthread_create.py \
   --match DIYRoom \
   --interval 0.5 \
@@ -67,6 +75,7 @@ When each `DIYRoom` process exits (or when you send `SIGINT` / `SIGTERM` to the 
 | `--lib-path` | *(auto-detect)* | Explicit path to shared library defining `pthread_create` (auto-detects glibc `>= 2.34` `libc.so.6` vs older `libpthread.so.0`) |
 | `--keep-data` / `--no-keep-data` | `--keep-data` | Keep or delete `perf_<pid>_<ts>.data` after `perf report` completes |
 | `--perf-bin` | `perf` | Path or command name for the `perf` binary |
+| `--sudo` | off | Prefix all `perf` commands with `sudo` (run watchdog as non-root when only `sudo perf` is permitted) |
 | `-v`, `--verbose` | off | Enable debug logging |
 
 ### Output Files

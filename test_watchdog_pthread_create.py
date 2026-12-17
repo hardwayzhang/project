@@ -48,6 +48,7 @@ class TestArgParser(unittest.TestCase):
         self.assertIsNone(args.lib_path)
         self.assertTrue(args.keep_data)
         self.assertEqual(args.perf_bin, "perf")
+        self.assertFalse(args.sudo)
 
         args2 = parser.parse_args(
             [
@@ -66,6 +67,7 @@ class TestArgParser(unittest.TestCase):
                 "--no-keep-data",
                 "--perf-bin",
                 "/usr/bin/perf",
+                "--sudo",
             ]
         )
         self.assertEqual(args2.match, "CustomTag")
@@ -76,6 +78,7 @@ class TestArgParser(unittest.TestCase):
         self.assertEqual(args2.lib_path, "/lib/libc.so.6")
         self.assertFalse(args2.keep_data)
         self.assertEqual(args2.perf_bin, "/usr/bin/perf")
+        self.assertTrue(args2.sudo)
 
         args3 = parser.parse_args(["--keep-data"])
         self.assertTrue(args3.keep_data)
@@ -173,6 +176,32 @@ class TestProcessDiscovery(unittest.TestCase):
                 ppid=1,
                 cmdline=["/tmp/my_perf_mock", "record", "DIYRoom"],
             )
+            # Watchdog-spawned `sudo perf` child and its grandchild
+            _create_fake_proc_entry(
+                proc_root,
+                108,
+                comm="sudo",
+                state="S",
+                ppid=101,
+                cmdline=["sudo", "/tmp/my_perf_mock", "record", "-o", "DIYRoom.data"],
+            )
+            _create_fake_proc_entry(
+                proc_root,
+                109,
+                comm="worker",
+                state="S",
+                ppid=108,
+                cmdline=["/usr/libexec/helper", "DIYRoom"],
+            )
+            # Unrelated `sudo -u root perf` process with flags taking arguments
+            _create_fake_proc_entry(
+                proc_root,
+                110,
+                comm="sudo",
+                state="S",
+                ppid=1,
+                cmdline=["sudo", "-u", "root", "LC_ALL=C", "/usr/bin/perf", "record", "-o", "DIYRoom.data"],
+            )
             # Zombie matching process
             _create_fake_proc_entry(
                 proc_root,
@@ -223,7 +252,7 @@ class TestProcessDiscovery(unittest.TestCase):
             matches = wd.discover_matching_processes(
                 "DIYRoom",
                 self_pid=101,
-                child_pids=[102],
+                child_pids=[102, 108],
                 perf_bin="/tmp/my_perf_mock",
                 proc_root=str(proc_root),
                 script_name="watchdog_pthread_create.py",
@@ -272,6 +301,34 @@ class TestEnsureUprobe(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 wd.ensure_uprobe("perf", "/lib/libc.so.6", "probe_watchdog", "pthread_create")
             self.assertIn("CAP_PERFMON", str(ctx.exception))
+
+    def test_use_sudo_prefixes_probe_commands(self) -> None:
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.side_effect = [
+                subprocess.CompletedProcess(["sudo", "/usr/bin/perf", "probe", "-l"], 0, "", ""),
+                subprocess.CompletedProcess(
+                    ["sudo", "/usr/bin/perf", "probe", "-x", "/lib/libc.so.6", "probe_watchdog:pthread_create=pthread_create"],
+                    0,
+                    "Added new event\n",
+                    "",
+                ),
+            ]
+            event = wd.ensure_uprobe(
+                "/usr/bin/perf",
+                "/lib/libc.so.6",
+                "probe_watchdog",
+                "pthread_create",
+                use_sudo=True,
+            )
+            self.assertEqual(event, "probe_watchdog:pthread_create")
+            self.assertEqual(
+                mock_run.call_args_list[0][0][0],
+                ["sudo", "/usr/bin/perf", "probe", "-l"],
+            )
+            self.assertEqual(
+                mock_run.call_args_list[1][0][0],
+                ["sudo", "/usr/bin/perf", "probe", "-x", "/lib/libc.so.6", "probe_watchdog:pthread_create=pthread_create"],
+            )
 
 
 class TestDaemonMocked(unittest.TestCase):
@@ -407,6 +464,157 @@ class TestDaemonMocked(unittest.TestCase):
                 [mock.call(signal.SIGINT), mock.call(signal.SIGTERM)],
             )
             proc.kill.assert_called_once()
+
+    def test_sudo_mode_prefixes_record_and_report_and_waits_for_natural_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            out_dir = Path(tmp) / "out"
+            _create_fake_proc_entry(
+                proc_root,
+                401,
+                comm="diy_room_demo",
+                state="S",
+                ppid=1,
+                cmdline=["./diy_room_demo", "--tag", "DIYRoom"],
+                starttime=333,
+            )
+
+            spawned_cmds: List[List[str]] = []
+            popen_kwargs: List[Dict[str, object]] = []
+            fake_proc_holder: Dict[str, mock.MagicMock] = {}
+
+            def fake_popen(cmd, **kwargs):
+                spawned_cmds.append(cmd)
+                popen_kwargs.append(kwargs)
+                data_file = Path(cmd[cmd.index("-o") + 1])
+                proc = mock.MagicMock()
+                proc.pid = 9401
+                proc.returncode = None
+                proc.poll.side_effect = lambda: proc.returncode
+
+                # Simulate `sudo perf record -p <pid>` flushing and exiting naturally
+                # when waited on after target exit (no SIGINT required).
+                def natural_wait(timeout=None):
+                    data_file.write_bytes(b"PERFILE2_SUDO_MOCK")
+                    proc.returncode = 0
+                    return 0
+
+                proc.wait.side_effect = natural_wait
+                fake_proc_holder["proc"] = proc
+                return proc
+
+            daemon = wd.WatchdogDaemon(
+                match="DIYRoom",
+                interval=0.1,
+                output_dir=str(out_dir),
+                perf_bin="/usr/bin/perf",
+                use_sudo=True,
+                proc_root=str(proc_root),
+                natural_exit_timeout=0.5,
+                sigint_timeout=0.5,
+            )
+            daemon.output_dir.mkdir(parents=True, exist_ok=True)
+            daemon.probe_event = "probe_watchdog:pthread_create"
+
+            with mock.patch("subprocess.Popen", side_effect=fake_popen):
+                with mock.patch("subprocess.run") as mock_run:
+                    mock_run.return_value = subprocess.CompletedProcess(
+                        ["sudo", "/usr/bin/perf", "report"],
+                        0,
+                        "# Samples: 2 of event 'probe_watchdog:pthread_create'\n  100.00% diy_room_demo\n",
+                        "",
+                    )
+
+                    daemon.tick()
+                    self.assertEqual(len(spawned_cmds), 1)
+                    self.assertEqual(
+                        spawned_cmds[0][:7],
+                        ["sudo", "/usr/bin/perf", "record", "-e", "probe_watchdog:pthread_create", "-c", "1"],
+                    )
+                    self.assertFalse(popen_kwargs[0]["start_new_session"])
+
+                    # Target PID 401 exits
+                    for f in (proc_root / "401").iterdir():
+                        f.unlink()
+                    (proc_root / "401").rmdir()
+
+                    reports = daemon.tick()
+                    self.assertEqual(len(reports), 1)
+                    # perf exited naturally during wait; no signal needed
+                    fake_proc_holder["proc"].send_signal.assert_not_called()
+                    report_cmd = mock_run.call_args_list[0][0][0]
+                    self.assertEqual(report_cmd[:5], ["sudo", "/usr/bin/perf", "report", "--stdio", "-i"])
+
+    def test_stop_perf_record_handles_permission_error_gracefully(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = wd.WatchdogDaemon(
+                output_dir=tmp,
+                use_sudo=True,
+                natural_exit_timeout=0.05,
+                sigint_timeout=0.05,
+                sigterm_timeout=0.05,
+            )
+
+            # Case 1: PermissionError on SIGINT, process still running after wait timeout -> no crash.
+            proc1 = mock.MagicMock()
+            proc1.pid = 5151
+            proc1.returncode = None
+            proc1.poll.return_value = None
+            proc1.send_signal.side_effect = PermissionError("Operation not permitted")
+            proc1.wait.side_effect = [
+                subprocess.TimeoutExpired(["sudo", "perf"], 0.05),
+                subprocess.TimeoutExpired(["sudo", "perf"], 0.05),
+            ]
+            session1 = wd.RecordingSession(
+                pid=1111,
+                cmdline="./diy_room_demo --tag DIYRoom",
+                start_time=100,
+                probe_event="probe_watchdog:pthread_create",
+                timestamp="20261217_120001",
+                data_path=Path(tmp) / "perf_1111.data",
+                report_path=Path(tmp) / "report_1111.txt",
+                proc=proc1,
+                output_file=tempfile.TemporaryFile(mode="w+b"),
+                started_at=wd.datetime.now(),
+            )
+            with self.assertLogs(wd.LOG, level="WARNING") as logs1:
+                rc1, _ = daemon.stop_perf_record(session1, target_exited=False)
+            self.assertIsNone(rc1)
+            proc1.send_signal.assert_called_once_with(signal.SIGINT)
+            proc1.kill.assert_not_called()
+            self.assertTrue(any("Cannot signal root-owned perf record" in msg for msg in logs1.output))
+
+            # Case 2: PermissionError on SIGINT, but process exits during the fallback wait.
+            proc2 = mock.MagicMock()
+            proc2.pid = 5252
+            proc2.returncode = None
+            proc2.poll.side_effect = lambda: proc2.returncode
+            proc2.send_signal.side_effect = PermissionError("Operation not permitted")
+            wait_calls = {"n": 0}
+
+            def wait_then_exit(timeout=None):
+                wait_calls["n"] += 1
+                if wait_calls["n"] == 1:
+                    raise subprocess.TimeoutExpired(["sudo", "perf"], 0.05)
+                proc2.returncode = 0
+                return 0
+
+            proc2.wait.side_effect = wait_then_exit
+            session2 = wd.RecordingSession(
+                pid=2222,
+                cmdline="./diy_room_demo --tag DIYRoom",
+                start_time=200,
+                probe_event="probe_watchdog:pthread_create",
+                timestamp="20261217_120002",
+                data_path=Path(tmp) / "perf_2222.data",
+                report_path=Path(tmp) / "report_2222.txt",
+                proc=proc2,
+                output_file=tempfile.TemporaryFile(mode="w+b"),
+                started_at=wd.datetime.now(),
+            )
+            rc2, _ = daemon.stop_perf_record(session2, target_exited=True)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(wait_calls["n"], 2)
 
 
 class TestEndToEndWithRealDemoBinary(unittest.TestCase):
