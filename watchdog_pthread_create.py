@@ -6,10 +6,7 @@ frame-pointer call graphs whenever pthread_create is invoked, and automatically
 runs `perf report --stdio` when each monitored process exits or on shutdown.
 """
 
-from __future__ import annotations
-
 import argparse
-from dataclasses import dataclass
 from datetime import datetime
 import logging
 import os
@@ -41,26 +38,75 @@ _NM_DEFINED_RE = re.compile(r"^\s*[0-9a-fA-F]+\s+[TWtwi]\s+(?P<sym>[^\s]+)\s*$")
 _LDCONFIG_LINE_RE = re.compile(r"^\s*(?P<name>[^\s]+)\s+\((?P<flags>[^)]*)\)\s+=>\s+(?P<path>.+?)\s*$")
 
 
-@dataclass(frozen=True)
 class ProcessInfo:
-    pid: int
-    cmdline: str
-    comm: str
-    start_time: Optional[int]
+    __slots__ = ("pid", "cmdline", "comm", "start_time")
+
+    def __init__(
+        self,
+        pid: int,
+        cmdline: str,
+        comm: str,
+        start_time: Optional[int],
+    ) -> None:
+        self.pid = pid
+        self.cmdline = cmdline
+        self.comm = comm
+        self.start_time = start_time
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ProcessInfo):
+            return NotImplemented
+        return (
+            self.pid == other.pid
+            and self.cmdline == other.cmdline
+            and self.comm == other.comm
+            and self.start_time == other.start_time
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"ProcessInfo(pid={self.pid!r}, cmdline={self.cmdline!r}, "
+            f"comm={self.comm!r}, start_time={self.start_time!r})"
+        )
 
 
-@dataclass
 class RecordingSession:
-    pid: int
-    cmdline: str
-    start_time: Optional[int]
-    probe_event: str
-    timestamp: str
-    data_path: Path
-    report_path: Path
-    proc: subprocess.Popen
-    output_file: IO[str]
-    started_at: datetime
+    __slots__ = (
+        "pid",
+        "cmdline",
+        "start_time",
+        "probe_event",
+        "timestamp",
+        "data_path",
+        "report_path",
+        "proc",
+        "output_file",
+        "started_at",
+    )
+
+    def __init__(
+        self,
+        pid: int,
+        cmdline: str,
+        start_time: Optional[int],
+        probe_event: str,
+        timestamp: str,
+        data_path: Path,
+        report_path: Path,
+        proc: subprocess.Popen,
+        output_file: IO[str],
+        started_at: datetime,
+    ) -> None:
+        self.pid = pid
+        self.cmdline = cmdline
+        self.start_time = start_time
+        self.probe_event = probe_event
+        self.timestamp = timestamp
+        self.data_path = data_path
+        self.report_path = report_path
+        self.proc = proc
+        self.output_file = output_file
+        self.started_at = started_at
 
 
 def _arch_ldconfig_hints() -> Tuple[str, ...]:
@@ -100,8 +146,9 @@ def _candidate_libraries_from_ldconfig() -> List[str]:
     try:
         res = subprocess.run(
             ["ldconfig", "-p"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
     except FileNotFoundError:
@@ -181,8 +228,9 @@ def library_defines_symbol(lib_path: str, symbol: str = "pthread_create") -> Opt
     try:
         res = subprocess.run(
             ["nm", "-D", "--defined-only", lib_path],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
         if res.returncode == 0:
@@ -198,8 +246,9 @@ def library_defines_symbol(lib_path: str, symbol: str = "pthread_create") -> Opt
     try:
         res = subprocess.run(
             ["readelf", "-Ws", "--dyn-syms", lib_path],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
         if res.returncode == 0:
@@ -221,8 +270,9 @@ def library_defines_symbol(lib_path: str, symbol: str = "pthread_create") -> Opt
     try:
         res = subprocess.run(
             ["objdump", "-T", lib_path],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
         if res.returncode == 0:
@@ -243,8 +293,9 @@ def _perf_probe_finds_symbol(perf_bin: str, lib_path: str, symbol: str = "pthrea
     try:
         res = subprocess.run(
             [perf_bin, "probe", "-x", lib_path, "-F", f"{symbol}*"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
     except FileNotFoundError:
@@ -371,8 +422,9 @@ def ensure_uprobe(
     try:
         list_res = subprocess.run(
             [perf_bin, "probe", "-l"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
     except FileNotFoundError as exc:
@@ -396,8 +448,9 @@ def ensure_uprobe(
     LOG.info("Creating perf uprobe: %s", " ".join(add_cmd))
     add_res = subprocess.run(
         add_cmd,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
         check=False,
     )
 
@@ -405,8 +458,9 @@ def ensure_uprobe(
         # Handle concurrent creation race where the probe already exists.
         recheck = subprocess.run(
             [perf_bin, "probe", "-l"],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
         if recheck.returncode == 0:
@@ -432,8 +486,9 @@ def ensure_uprobe(
 
     recheck = subprocess.run(
         [perf_bin, "probe", "-l"],
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
         check=False,
     )
     if recheck.returncode == 0:
@@ -727,7 +782,7 @@ class WatchdogDaemon:
                 stdout=output_file,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                text=True,
+                universal_newlines=True,
             )
         except OSError as exc:
             output_file.close()
@@ -833,8 +888,9 @@ class WatchdogDaemon:
         report_cmd = [self.perf_bin, "report", "--stdio", "-i", str(session.data_path)]
         res = subprocess.run(
             report_cmd,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
 
@@ -843,8 +899,8 @@ class WatchdogDaemon:
             f"# Target PID: {session.pid}",
             f"# Target Cmdline: {session.cmdline}",
             f"# Probe Event: {session.probe_event}",
-            f"# Started: {session.started_at.isoformat(timespec='seconds')}",
-            f"# Ended: {ended_at.isoformat(timespec='seconds')}",
+            f"# Started: {session.started_at.strftime('%Y-%m-%dT%H:%M:%S')}",
+            f"# Ended: {ended_at.strftime('%Y-%m-%dT%H:%M:%S')}",
             f"# Perf Data: {session.data_path}",
             f"# Perf Record Exit Code: {record_rc}",
             f"# Perf Report Exit Code: {res.returncode}",

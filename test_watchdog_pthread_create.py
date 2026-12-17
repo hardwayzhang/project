@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Unit and integration tests for watchdog_pthread_create.py and diy_room_demo."""
 
-from __future__ import annotations
-
 import os
 from pathlib import Path
 import signal
@@ -12,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from typing import Dict, List
 import unittest
 from unittest import mock
 
@@ -25,7 +24,7 @@ def _create_fake_proc_entry(
     comm: str,
     state: str,
     ppid: int,
-    cmdline: list[str],
+    cmdline: List[str],
     starttime: int = 1000,
 ) -> None:
     pdir = proc_root / str(pid)
@@ -259,7 +258,7 @@ class TestEnsureUprobe(unittest.TestCase):
             self.assertEqual(event, "probe_watchdog:pthread_create")
             self.assertEqual(mock_run.call_count, 2)
             self.assertEqual(
-                mock_run.call_args_list[1].args[0],
+                mock_run.call_args_list[1][0][0],
                 ["perf", "probe", "-x", "/lib/libc.so.6", "probe_watchdog:pthread_create=pthread_create"],
             )
 
@@ -283,8 +282,8 @@ class TestDaemonMocked(unittest.TestCase):
             _create_fake_proc_entry(proc_root, 301, comm="diy_room_demo", state="S", ppid=1, cmdline=["./diy_room_demo", "--tag", "DIYRoom"], starttime=111)
             _create_fake_proc_entry(proc_root, 302, comm="diy_room_demo", state="S", ppid=1, cmdline=["./diy_room_demo", "--tag", "DIYRoom"], starttime=222)
 
-            spawned_cmds: list[list[str]] = []
-            fake_procs: dict[int, mock.MagicMock] = {}
+            spawned_cmds: List[List[str]] = []
+            fake_procs: Dict[int, mock.MagicMock] = {}
 
             def fake_popen(cmd, **kwargs):
                 spawned_cmds.append(cmd)
@@ -503,7 +502,7 @@ class TestEndToEndWithRealDemoBinary(unittest.TestCase):
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
+                universal_newlines=True,
             )
 
             demo_short_1 = None
@@ -524,19 +523,19 @@ class TestEndToEndWithRealDemoBinary(unittest.TestCase):
                     [str(demo_bin), "--tag", f"{unique_tag}_A", "--duration", "0.8", "--interval", "0.35"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
+                    universal_newlines=True,
                 )
                 demo_short_2 = subprocess.Popen(
                     [str(demo_bin), "--tag", f"{unique_tag}_B", "--duration", "0.8", "--interval", "0.35"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
+                    universal_newlines=True,
                 )
                 demo_long = subprocess.Popen(
                     [str(demo_bin), "--tag", f"{unique_tag}_LONG", "--duration", "10.0", "--interval", "1.0"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    text=True,
+                    universal_newlines=True,
                 )
 
                 self.assertEqual(demo_short_1.wait(timeout=5.0), 0)

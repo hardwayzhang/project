@@ -12,14 +12,15 @@ A continuous multi-process Linux `perf` uprobe watchdog (`watchdog_pthread_creat
 
 Real `perf probe` + `perf record` execution requires a Linux host with:
 
-1. **`perf` installed** (e.g. `linux-tools-common` and `linux-tools-$(uname -r)` on Ubuntu/Debian, or `perf` on RHEL/Fedora).
-2. **Privileges**:
+1. **Python 3.6+** (standard library only, tested for Python 3.6.8+ compatibility).
+2. **`perf` installed** (e.g. `linux-tools-common` and `linux-tools-$(uname -r)` on Ubuntu/Debian, or `perf` on RHEL/Fedora).
+3. **Privileges**:
    - Run as `root` (`sudo`), **or** grant `CAP_PERFMON` + `CAP_SYS_ADMIN` (for registering uprobes in tracefs `/sys/kernel/tracing/uprobe_events` or `/sys/kernel/debug/tracing/uprobe_events`).
    - If running non-root with `CAP_PERFMON`, ensure `/proc/sys/kernel/perf_event_paranoid` permits profiling (typically `<= 0` or `-1`):
      ```bash
      sudo sysctl -w kernel.perf_event_paranoid=-1
      ```
-3. **Frame pointers**: Target binaries (such as `diy_room_demo`) should be compiled with `-fno-omit-frame-pointer -g` so `--call-graph fp` unwinds user-space call stacks cleanly.
+4. **Frame pointers**: Target binaries (such as `diy_room_demo`) should be compiled with `-fno-omit-frame-pointer -g` so `--call-graph fp` unwinds user-space call stacks cleanly.
 
 ## Build & Run the Demo Program
 
