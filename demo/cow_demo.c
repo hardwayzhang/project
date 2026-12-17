@@ -20,8 +20,6 @@ extern char **environ;
 __attribute__((aligned(4096)))
 static volatile unsigned char g_parent_global_buf[8192] = { 'G' };
 
-static volatile unsigned char g_sink = 0;
-
 static void write_str(const char *s) {
     ssize_t unused = write(STDOUT_FILENO, s, strlen(s));
     (void)unused;
@@ -29,7 +27,7 @@ static void write_str(const char *s) {
 
 __attribute__((noinline))
 static unsigned char child_read_only_parent_mem(const volatile unsigned char *readonly_buf) {
-    /* Reading a COW page must NOT trigger do_wp_page / wp_page_copy. */
+    /* Reading a COW page must NOT trigger do_wp_page. */
     volatile unsigned char val = (unsigned char)(readonly_buf[0] + readonly_buf[128]);
     return val;
 }
@@ -53,23 +51,15 @@ static void child_modify_mmap(volatile unsigned char *mmap_buf) {
 }
 
 __attribute__((noinline))
-static void child_modify_zero_page(volatile unsigned char *zero_buf) {
-    /* Writes to a page previously mapped to the shared zero page (vmf->page == NULL). */
-    zero_buf[0x40] = '0';
-}
-
-__attribute__((noinline))
 static void child_run_workload(
     const volatile unsigned char *readonly_buf,
     volatile unsigned char *heap_buf,
-    volatile unsigned char *mmap_buf,
-    volatile unsigned char *zero_buf
+    volatile unsigned char *mmap_buf
 ) {
     child_read_only_parent_mem(readonly_buf);
     child_modify_global();
     child_modify_heap(heap_buf);
     child_modify_mmap(mmap_buf);
-    child_modify_zero_page(zero_buf);
 }
 
 static int wait_for_ready_file(const char *ready_file, pid_t tracer_pid, int timeout_ms) {
@@ -249,16 +239,6 @@ int main(int argc, char **argv) {
     memset(ro_raw, 'R', 4096);
     volatile unsigned char *readonly_buf = (volatile unsigned char *)ro_raw;
 
-    /* 5. Control buffer: parent only reads so PTE points to shared zero page. */
-    void *zero_raw = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (zero_raw == MAP_FAILED) {
-        perror("mmap zero");
-        return 1;
-    }
-    volatile unsigned char *zero_buf = (volatile unsigned char *)zero_raw;
-    g_sink = zero_buf[0];
-
     char ready_file[256];
     snprintf(ready_file, sizeof(ready_file), "%s/ready.%d", out_dir, (int)getpid());
     mkdir(out_dir, 0755);
@@ -273,8 +253,6 @@ int main(int argc, char **argv) {
            (const void *)mmap_buf, (const void *)&mmap_buf[0x200]);
     printf("  readonly_buf (child read-only control): %p\n",
            (const void *)readonly_buf);
-    printf("  zero_buf     (zero-page write @ +0x40): %p  (target=%p)\n",
-           (const void *)zero_buf, (const void *)&zero_buf[0x40]);
     fflush(stdout);
 
     int pipefd[2];
@@ -316,7 +294,7 @@ int main(int argc, char **argv) {
         }
 
         /* Execute child workload that modifies parent-inherited memory. */
-        child_run_workload(readonly_buf, heap_buf, mmap_buf, zero_buf);
+        child_run_workload(readonly_buf, heap_buf, mmap_buf);
 
         _exit(0);
     }
@@ -353,6 +331,5 @@ int main(int argc, char **argv) {
     free(heap_raw);
     munmap(mmap_raw, 8192);
     munmap(ro_raw, 4096);
-    munmap(zero_raw, 4096);
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }

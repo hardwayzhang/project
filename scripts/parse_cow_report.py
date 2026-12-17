@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Parse `perf script` output for do_wp_page / wp_page_copy COW kprobes.
+"""Parse `perf script` output for do_wp_page COW kprobe events.
 
-Correlates do_wp_page and wp_page_copy events to separate real parent-shared
-COW page copies (wp_page_copy with vmf->page != 0) from zero-page faults
-(wp_page_copy with vmf->page == 0) and page reuse, maps faulting addresses to
-/proc/<pid>/maps VMAs, and resolves source file:line via addr2line when available.
+Maps faulting virtual addresses to /proc/<pid>/maps VMAs and resolves
+source file:line via addr2line when available.
 """
 
 import argparse
@@ -13,12 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections import Counter
 
-
-# Example perf script header lines:
-#   cow_demo 12345 [001] 1234.567890: probe:cow_do_wp_page_99: (ffffffff813dca20) addr=0x... real_addr=0x...
-#   cow_demo 12345 1234.567890: probe:cow_do_wp_page_99: (ffffffff813dca20) addr=0x...
 HEADER_RE = re.compile(
     r"^(?P<comm>.+?)\s+(?P<pid>\d+)(?:/(?P<tid>\d+))?\s+"
     r"(?:\[(?P<cpu>\d+)\]\s+)?(?P<time>\d+\.\d+):\s+"
@@ -191,71 +184,6 @@ class Addr2LineResolver:
         return None
 
 
-def correlate_events(events, probe_mode, do_wp_probe, wp_copy_probe):
-    """Correlate do_wp_page and wp_page_copy into classified COW records."""
-    records = []
-
-    if probe_mode == "wp_page_copy":
-        for ev in events:
-            page = ev["args"].get("page", 0)
-            kind = "REAL_COW_COPY" if page != 0 else "ZERO_PAGE"
-            records.append({"kind": kind, "primary": ev, "do_wp": None, "wp_copy": ev})
-        return records
-
-    if probe_mode == "do_wp_page":
-        for ev in events:
-            records.append({"kind": "DO_WP_PAGE", "primary": ev, "do_wp": ev, "wp_copy": None})
-        return records
-
-    # probe_mode == "both": match each do_wp_page with its immediate wp_page_copy
-    # for the same (tid, addr) when present.
-    pending_do_wp = {}
-    for ev in events:
-        ename = ev["event"]
-        addr = ev["args"].get("addr")
-        key = (ev["tid"], addr)
-
-        if ename == do_wp_probe or "do_wp_page" in ename:
-            if key in pending_do_wp:
-                prev = pending_do_wp.pop(key)
-                records.append(
-                    {
-                        "kind": "WP_REUSE_OR_OTHER",
-                        "primary": prev,
-                        "do_wp": prev,
-                        "wp_copy": None,
-                    }
-                )
-            pending_do_wp[key] = ev
-        elif ename == wp_copy_probe or "wp_page_copy" in ename:
-            matched_do_wp = pending_do_wp.pop(key, None)
-            page = ev["args"].get("page", 0)
-            kind = "REAL_COW_COPY" if page != 0 else "ZERO_PAGE"
-            records.append(
-                {
-                    "kind": kind,
-                    "primary": matched_do_wp or ev,
-                    "do_wp": matched_do_wp,
-                    "wp_copy": ev,
-                }
-            )
-        else:
-            records.append({"kind": "OTHER", "primary": ev, "do_wp": ev, "wp_copy": None})
-
-    for leftover in pending_do_wp.values():
-        records.append(
-            {
-                "kind": "WP_REUSE_OR_OTHER",
-                "primary": leftover,
-                "do_wp": leftover,
-                "wp_copy": None,
-            }
-        )
-
-    records.sort(key=lambda r: r["primary"]["time"])
-    return records
-
-
 def format_vma_label(vma, args):
     if vma:
         return f"{vma['path']} ({vma['perms']} {hex(vma['start'])}-{hex(vma['end'])})"
@@ -267,61 +195,34 @@ def format_vma_label(vma, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Parse COW perf script output.")
+    parser = argparse.ArgumentParser(description="Parse do_wp_page COW perf script output.")
     parser.add_argument("--perf-script", required=True, help="Path to perf script output")
     parser.add_argument("--maps", default="", help="Path to /proc/<pid>/maps snapshot")
-    parser.add_argument("--probe-mode", default="both")
-    parser.add_argument("--do-wp-probe", default="probe:cow_do_wp_page")
-    parser.add_argument("--wp-copy-probe", default="probe:cow_wp_page_copy")
-    parser.add_argument("--include-zero-page", action="store_true")
     parser.add_argument("--show-kernel-stack", action="store_true")
     args = parser.parse_args()
 
     vmas = parse_maps(args.maps)
-    raw_events = parse_perf_script(args.perf_script)
-    records = correlate_events(
-        raw_events, args.probe_mode, args.do_wp_probe, args.wp_copy_probe
-    )
+    events = parse_perf_script(args.perf_script)
     resolver = Addr2LineResolver(vmas)
 
-    counts = Counter(r["kind"] for r in records)
-
-    displayed = []
-    for rec in records:
-        if rec["kind"] == "ZERO_PAGE" and not args.include_zero_page:
-            continue
-        displayed.append(rec)
-
     print("========================================================================")
-    print("Fork Child COW Memory Modification Trace Report (perf -g)")
+    print("Fork Child COW Memory Modification Trace Report (do_wp_page, perf -g)")
     print("========================================================================")
-    print(f"Probe mode             : {args.probe_mode}")
-    print(f"Raw probe samples      : {len(raw_events)}")
-    print(f"Classified events      : {len(records)}")
-    zero_label = "ZERO_PAGE (shown)   " if args.include_zero_page else "ZERO_PAGE (filtered)"
-    print(f"  REAL_COW_COPY        : {counts.get('REAL_COW_COPY', 0)}")
-    print(f"  {zero_label} : {counts.get('ZERO_PAGE', 0)}")
-    if counts.get("WP_REUSE_OR_OTHER", 0):
-        print(f"  WP_REUSE_OR_OTHER    : {counts.get('WP_REUSE_OR_OTHER', 0)}")
-    if counts.get("DO_WP_PAGE", 0):
-        print(f"  DO_WP_PAGE           : {counts.get('DO_WP_PAGE', 0)}")
+    print(f"do_wp_page events      : {len(events)}")
     print("========================================================================")
 
-    if not displayed:
-        print("No matching COW modification events recorded.")
+    if not events:
+        print("No do_wp_page events recorded.")
         return 0
 
-    for idx, rec in enumerate(displayed, start=1):
-        ev = rec["primary"]
-        wp_ev = rec["wp_copy"]
+    for idx, ev in enumerate(events, start=1):
         a = ev["args"]
         real_addr = a.get("real_addr", a.get("addr"))
         page_addr = a.get("addr")
         orig_pte = a.get("orig_pte")
-        page_ptr = wp_ev["args"].get("page") if wp_ev else None
         vma = find_vma(vmas, real_addr)
 
-        print(f"\n[Event #{idx}] {rec['kind']}")
+        print(f"\n[Event #{idx}] do_wp_page")
         print(
             f"  Process    : {ev['comm']} (pid={ev['pid']}, tid={ev['tid']}, cpu={ev['cpu']}, time={ev['time']:.6f})"
         )
@@ -329,18 +230,14 @@ def main():
             print(f"  Fault Addr : real_addr={hex(real_addr)}  page_addr={hex(page_addr)}")
         if orig_pte is not None:
             pfn = (orig_pte >> 12) & 0xFFFFFFFFFF
-            print(f"  PTE / Page : orig_pte={hex(orig_pte)} (pfn={hex(pfn)})" + (f"  vmf->page={hex(page_ptr)}" if page_ptr is not None else ""))
+            print(f"  Orig PTE   : orig_pte={hex(orig_pte)} (pfn={hex(pfn)})")
         print(f"  Memory VMA : {format_vma_label(vma, a)}")
 
-        user_frames = ev["user_frames"]
-        if not user_frames and wp_ev is not None:
-            user_frames = wp_ev["user_frames"]
-
         print("  User Stack :")
-        if not user_frames:
+        if not ev["user_frames"]:
             print("    <no user frames captured>")
         else:
-            for depth, fr in enumerate(user_frames):
+            for depth, fr in enumerate(ev["user_frames"]):
                 loc = resolver.resolve(fr["dso"], fr["ip"])
                 loc_str = f" [{loc}]" if loc else ""
                 print(f"    #{depth:<2d} 0x{fr['ip']} {fr['sym']} ({fr['dso']}){loc_str}")

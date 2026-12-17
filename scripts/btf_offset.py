@@ -2,8 +2,7 @@
 """Resolve kernel struct field byte offsets from /sys/kernel/btf/vmlinux.
 
 Used by trace_cow.sh to build `perf probe` kprobe fetch arguments for
-`do_wp_page(struct vm_fault *vmf)` and `wp_page_copy(struct vm_fault *vmf)`
-without requiring kernel DWARF debuginfo packages.
+`do_wp_page(struct vm_fault *vmf)` without requiring kernel DWARF debuginfo.
 """
 
 import argparse
@@ -193,7 +192,7 @@ def resolve_offsets(btf_path):
     vmf_fields = flatten_struct_fields(types, find_struct(types, "vm_fault"))
     vma_fields = flatten_struct_fields(types, find_struct(types, "vm_area_struct"))
 
-    required_vmf = ("vma", "address", "orig_pte", "page")
+    required_vmf = ("vma", "address", "orig_pte")
     for field in required_vmf:
         if field not in vmf_fields:
             raise RuntimeError(f"Field vm_fault.{field} not found in BTF")
@@ -213,7 +212,6 @@ def resolve_offsets(btf_path):
         "VMF_ADDR": hex(vmf_fields["address"]),
         "VMF_REAL_ADDR": hex(real_addr_off),
         "VMF_ORIG_PTE": hex(vmf_fields["orig_pte"]),
-        "VMF_PAGE": hex(vmf_fields["page"]),
         "VMA_START": hex(vma_fields["vm_start"]),
         "VMA_END": hex(vma_fields["vm_end"]),
     }
